@@ -1,37 +1,52 @@
 // Data layer. Every route and the sync engine go through readTable and
 // writeTable only. Two backends sit behind this one interface:
 // - Blob backend when BLOB_READ_WRITE_TOKEN is set (used on Vercel).
-// - Local JSON files under data/tables/ otherwise (local dev only).
+// - In-memory store otherwise (module-level Map). The app keeps working
+//   without a Blob token, including on Vercel; the memory store lives for
+//   the life of this server instance and is seeded from lib/seed.ts on
+//   first access.
 // A Postgres backend can be added later behind the same interface.
 
-import { promises as fs } from "fs";
-import path from "path";
 import { list, put } from "@vercel/blob";
 
 // One JSON file per table in Vercel Blob.
 const BLOB_PREFIX = "integration-middleware/tables";
 
-// Local JSON files live here.
-const LOCAL_DIR = path.join(process.cwd(), "data", "tables");
-
 function useBlob(): boolean {
   return Boolean(process.env.BLOB_READ_WRITE_TOKEN);
 }
 
-function failIfVercelWithoutToken(): void {
-  // On Vercel the Blob token is required. Fail loudly, never fall back.
-  if (process.env.VERCEL === "1" && !process.env.BLOB_READ_WRITE_TOKEN) {
-    throw new Error(
-      "BLOB_READ_WRITE_TOKEN is required on Vercel. Connect the Blob store to this project."
-    );
-  }
+// ---- In-memory fallback (no Blob token) ----
+
+const memoryTables = new Map<string, any[]>();
+let memorySeeded = false;
+let memorySeedPromise: Promise<void> | null = null;
+
+function deepCopy<T>(rows: T[]): T[] {
+  return JSON.parse(JSON.stringify(rows)) as T[];
+}
+
+// Seed the memory store from lib/seed.ts on first access. The seed data is
+// copied in directly (not through seedAll/writeTable) so seeding can never
+// recurse back into this function.
+async function ensureMemorySeeded(): Promise<void> {
+  if (memorySeeded) return;
+  if (memorySeedPromise) return memorySeedPromise;
+  memorySeedPromise = (async () => {
+    const s = await import("./seed");
+    memoryTables.set("settings", [s.defaultSettings()]);
+    memoryTables.set("mappings", deepCopy(s.SEED_MAPPINGS));
+    memoryTables.set("xrefs", deepCopy(s.SEED_XREFS));
+    memoryTables.set("runs", []);
+    memorySeeded = true;
+  })();
+  return memorySeedPromise;
 }
 
 // Read one table. Returns an empty array when the table does not exist yet.
 export async function readTable<T = Record<string, unknown>>(
   name: string
 ): Promise<T[]> {
-  failIfVercelWithoutToken();
   if (useBlob()) {
     const key = `${BLOB_PREFIX}/${name}.json`;
     const { blobs } = await list({ prefix: key });
@@ -42,14 +57,8 @@ export async function readTable<T = Record<string, unknown>>(
     const data = (await res.json()) as T[];
     return Array.isArray(data) ? data : [];
   }
-  const file = path.join(LOCAL_DIR, `${name}.json`);
-  try {
-    const raw = await fs.readFile(file, "utf-8");
-    const data = JSON.parse(raw) as T[];
-    return Array.isArray(data) ? data : [];
-  } catch {
-    return [];
-  }
+  await ensureMemorySeeded();
+  return deepCopy((memoryTables.get(name) ?? []) as T[]);
 }
 
 // Save one table, replacing its whole contents.
@@ -57,7 +66,6 @@ export async function writeTable<T = Record<string, unknown>>(
   name: string,
   rows: T[]
 ): Promise<void> {
-  failIfVercelWithoutToken();
   if (useBlob()) {
     const key = `${BLOB_PREFIX}/${name}.json`;
     await put(key, JSON.stringify(rows, null, 2), {
@@ -67,7 +75,6 @@ export async function writeTable<T = Record<string, unknown>>(
     });
     return;
   }
-  await fs.mkdir(LOCAL_DIR, { recursive: true });
-  const file = path.join(LOCAL_DIR, `${name}.json`);
-  await fs.writeFile(file, JSON.stringify(rows, null, 2), "utf-8");
+  await ensureMemorySeeded();
+  memoryTables.set(name, deepCopy(rows));
 }
