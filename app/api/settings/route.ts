@@ -9,7 +9,7 @@ export const dynamic = "force-dynamic";
 // this is a sample-data app with no real secrets in it).
 export async function GET() {
   const rows = await readTable<Settings>("settings");
-  return NextResponse.json(rows[0] || defaultSettings());
+  return NextResponse.json(rows[0] || defaultSettings(), { headers: { "Cache-Control": "no-store" } });
 }
 
 // POST /api/settings - save connection settings and switches.
@@ -28,5 +28,5 @@ export async function POST(req: Request) {
     simulateAdpOutage: body.simulateAdpOutage ?? current.simulateAdpOutage,
   };
   await writeTable("settings", [next]);
-  return NextResponse.json(next);
+  return NextResponse.json(next, { headers: { "Cache-Control": "no-store" } });
 }
