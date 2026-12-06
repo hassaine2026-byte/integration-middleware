@@ -81,21 +81,19 @@ npm run build
 | `DELTEK_USER` / `DELTEK_PASS` | Deltek login (defaults for Connections) |
 | `ADP_BASE_URL` | ADP app base URL (default for Connections) |
 | `ADP_USER` / `ADP_PASS` | ADP login (defaults for Connections) |
-| `BLOB_READ_WRITE_TOKEN` | Vercel Blob token. Required on Vercel; when it is not set, the app uses local JSON files under `data/tables/` instead |
+| `BLOB_READ_WRITE_TOKEN` | Optional static Blob token; Vercel uses connected-store OIDC, local runs use memory by default |
 
 ## Data layer
 
 `lib/db.ts` exposes one small interface, `readTable(name)` /
 `writeTable(name, rows)`, with two backends behind it:
 
-- **Blob backend** when `BLOB_READ_WRITE_TOKEN` is set: one JSON file per
-  table in Vercel Blob, key `integration-middleware/tables/<name>.json`.
-- **Local JSON backend** when the token is not set: the same JSON files
-  under `data/tables/` (gitignored, local development only).
+- **Private Blob backend** on Vercel with the connected store's OIDC identity,
+  or locally with an explicit read/write token. Paths are
+  `integration-middleware/tables/<name>.json`.
+- **In-memory backend** for local practice by default.
 
-On Vercel (`VERCEL=1`) the Blob token is required. If it is missing, the
-app fails loudly at startup instead of silently falling back to local
-files. A Postgres backend can be added later behind the same interface.
+Storage errors propagate on Vercel; no memory fallback is used.
 
 ## API endpoints
 
@@ -132,8 +130,7 @@ With the Deltek and ADP apps running, the sample data produces this loop:
 ## Deploy
 
 Deployment uses `deploy.sh`. The Vercel project must already exist in the
-Vercel dashboard under Hass Team, with the Blob store connected to it so
-`BLOB_READ_WRITE_TOKEN` is set.
+Vercel dashboard under Hass Team, with the Blob store connected to it using OIDC (`BLOB_STORE_ID`).
 
 ```bash
 ./deploy.sh integration-middleware
@@ -150,7 +147,7 @@ other application projects to this store. Each app also prefixes its table
 paths with `integration-middleware/tables/` as a second isolation boundary.
 
 Vercel deployments always use persistent storage with the connected store's
-`BLOB_middleware-data_ID` and OIDC identity (or an explicit `BLOB_READ_WRITE_TOKEN`).
+`BLOB_STORE_ID` and OIDC identity (or an explicit `BLOB_READ_WRITE_TOKEN`).
 Storage failures are reported instead of falling back to an empty memory store.
 Private SDK reads bypass the cache; saves explicitly overwrite the table file.
 Defaults are returned only for missing tables and never written during reads,
