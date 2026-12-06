@@ -202,7 +202,7 @@ export default function SyncPage() {
                         {l.mappedPaycode ? ` -> ${l.mappedPaycode}` : ""}
                       </td>
                       <td>{l.hours}</td>
-                      <td>{l.status}</td>
+                      <td>{l.status}{l.action && l.action !== "failed" ? ` (${l.action})` : ""}</td>
                       <td className="text-red-700">
                         {l.errorCode ? `${l.httpStatus} ${l.errorCode}` : ""}
                         {l.error && !l.errorCode ? l.error : ""}

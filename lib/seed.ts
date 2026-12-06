@@ -44,6 +44,7 @@ export async function seedAll(): Promise<Record<string, number>> {
   await writeTable("mappings", SEED_MAPPINGS);
   await writeTable("xrefs", SEED_XREFS);
   await writeTable("runs", []);
+  await writeTable("deliveries", []);
 
   return {
     settings: 1,

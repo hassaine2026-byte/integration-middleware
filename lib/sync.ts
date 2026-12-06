@@ -10,11 +10,11 @@
 // 8. Mark Deltek timesheets Sent / Part Sent.
 // Never guess a paycode or an associate ID.
 //
-// Where hours live: the middleware holds NO time entries of its own.
-// Entries exist only inside a run (its log and per-line results), built
-// from the live Deltek fetch. Before any run, there is nothing to show.
+// Approved time comes from Deltek. Confirmed payload receipts in deliveries
+// track what ADP accepted, so subsequent changes become explicit corrections.
 
 import { readTable, writeTable } from "./db";
+import { deliverLine } from "./deliver";
 import { defaultSettings } from "./seed";
 import {
   PAY_PERIOD_END,
@@ -101,7 +101,7 @@ function normalizeEntry(raw: Record<string, unknown>): TimeEntry {
     workDate: pick(raw, "workDate", "date"),
     start_time: pick(raw, "start_time", "startTime"),
     end_time: pick(raw, "end_time", "endTime"),
-    meal_hours: pickNum(raw, "meal_hours", "mealHours") || 0.5,
+    meal_hours: typeof raw.meal_hours === "number" ? raw.meal_hours : typeof raw.mealHours === "number" ? raw.mealHours : 0.5,
     paycode: pick(raw, "paycode", "payType", "pay_type"),
     hours: pickNum(raw, "hours"),
   };
@@ -463,137 +463,44 @@ export async function runSync(mode: "sync" | "resend"): Promise<SyncRun> {
     return finish();
   }
 
-  // ---------- Step 6: POST the lines to ADP ----------
-  const adpEntries = sendable.map((e) => ({
-    sourceRef: e.sourceRef,
-    associateId: e.associateId,
-    workDate: e.workDate,
-    startTime: e.start_time,
-    endTime: e.end_time,
-    mealHours: e.meal_hours,
-    paycode: e.adpPaycode,
-    hours: e.hours,
-  }));
-  let post: FetchResult;
-  try {
-    post = await adpCall(`${adp}/payroll/v1/time-entries`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${adpToken}`,
-      },
-      body: JSON.stringify({
-        batch: {
-          payPeriodStart: PAY_PERIOD_START,
-          payPeriodEnd: PAY_PERIOD_END,
-        },
-        entries: adpEntries,
-      }),
-    });
-  } catch (e) {
-    addLog("6-post", `POST to ADP failed: ${String(e)}`);
-    status = "error";
-    return finish();
-  }
-  addLog(
-    "6-post",
-    `POST ${adp}/payroll/v1/time-entries (${adpEntries.length} lines)`,
-    { status: post.status }
-  );
-
-  // A 500 from ADP stops the run. Lines stay WAITING, never marked failed.
-  if (post.status === 500) {
-    addLog("6-post", "ADP answered 500. Run stopped. Lines stay WAITING.");
-    status = "stopped";
-    waiting = sendable.length;
-    for (const e of sendable) {
-      lines.push({ ...e, mappedPaycode: e.adpPaycode, status: "WAITING" });
-    }
-    return finish();
-  }
-
-  // ---------- Step 7: record per-line results ----------
-  // ADP returns 201 (all accepted), 207 (partial), or per-line 400/409.
-  const results = parseAdpResults(post);
-  for (const e of sendable) {
-    const r = results.get(e.sourceRef);
-    const common = {
-      sourceRef: e.sourceRef,
-      start_time: e.start_time,
-      end_time: e.end_time,
+  // Compare confirmed payloads, reconcile legacy entries, and replace changed
+  // content in place. Persist a receipt only after ADP confirms the content.
+  for (const [index, e] of sendable.entries()) {
+    const waitForRemaining = () => {
+      for (const pending of sendable.slice(index + 1)) {
+        waiting++;
+        lines.push({ ...pending, mappedPaycode: pending.adpPaycode, status: "WAITING" });
+      }
     };
-    if (!r) {
-      // No per-line detail: a 2xx means accepted, anything else is a failure.
-      if (post.status >= 200 && post.status < 300) {
+    try {
+      const result = await deliverLine(adp, adpToken,
+        { payPeriodStart: PAY_PERIOD_START, payPeriodEnd: PAY_PERIOD_END },
+        { sourceRef: e.sourceRef, associateId: e.associateId, workDate: e.workDate,
+          startTime: e.start_time || null, endTime: e.end_time || null,
+          mealHours: e.meal_hours, paycode: e.adpPaycode, hours: e.hours }, adpCall);
+      const common = { ...e, mappedPaycode: e.adpPaycode, httpStatus: result.status, action: result.action };
+      if (result.action !== "failed") {
         sent++;
-        lines.push({
-          ...e,
-          mappedPaycode: e.adpPaycode,
-          status: "SENT",
-          httpStatus: post.status,
-        });
-        addLog("7-results", `Line ${e.sourceRef}: accepted by ADP.`, {
-          ...common,
-          status: post.status,
-        });
+        lines.push({ ...common, status: "SENT" });
+        addLog("7-results", `Line ${e.sourceRef}: ${result.action === "unchanged" ? "unchanged, already confirmed in ADP; no new hours added" : result.action === "corrected" ? "corrected existing ADP line in place" : "imported into ADP"}.`,
+          { sourceRef: e.sourceRef, status: result.status });
+      } else if (result.status >= 500) {
+        waiting++;
+        lines.push({ ...common, status: "WAITING", error: result.error, errorCode: result.code });
+        addLog("6-post", `Line ${e.sourceRef}: ${result.error}. Retained for retry.`, { status: result.status });
+        waitForRemaining();
+        break;
       } else {
         failed++;
-        lines.push({
-          ...e,
-          mappedPaycode: e.adpPaycode,
-          status: "FAILED",
-          error: `ADP answered ${post.status}.`,
-          httpStatus: post.status,
-        });
-        addLog("7-results", `Line ${e.sourceRef}: ADP answered ${post.status}.`, {
-          ...common,
-          status: post.status,
-        });
+        lines.push({ ...common, status: "FAILED", error: result.error, errorCode: result.code });
+        addLog("7-results", `Line ${e.sourceRef}: ${result.error}`, { status: result.status });
       }
-      continue;
-    }
-    if (r.status === 409 || r.code === "duplicate") {
-      // Duplicate sourceRef: already in ADP. Treat as done, never double-add.
-      sent++;
-      lines.push({
-        ...e,
-        mappedPaycode: e.adpPaycode,
-        status: "SENT",
-        httpStatus: 409,
-      });
-      addLog(
-        "7-results",
-        `Line ${e.sourceRef}: 409 duplicate, already in ADP. Treated as done.`,
-        { ...common, status: 409 }
-      );
-    } else if (r.status >= 200 && r.status < 300) {
-      sent++;
-      lines.push({
-        ...e,
-        mappedPaycode: e.adpPaycode,
-        status: "SENT",
-        httpStatus: r.status,
-      });
-      addLog("7-results", `Line ${e.sourceRef}: accepted by ADP.`, {
-        ...common,
-        status: r.status,
-      });
-    } else {
-      failed++;
-      const code = r.code || "adp_error";
-      lines.push({
-        ...e,
-        mappedPaycode: e.adpPaycode,
-        status: "FAILED",
-        errorCode: code,
-        error: r.error || `ADP answered ${r.status}.`,
-        httpStatus: r.status,
-      });
-      addLog(
-        "7-results",
-        `Line ${e.sourceRef}: ${r.status} ${code} - ${r.error || ""}`,
-        { ...common, status: r.status }
-      );
+    } catch (error) {
+      waiting++;
+      lines.push({ ...e, mappedPaycode: e.adpPaycode, status: "WAITING", error: String(error) });
+      addLog("6-post", `Line ${e.sourceRef}: delivery unconfirmed; retry will reconcile against ADP. ${String(error)}`);
+      waitForRemaining();
+      break;
     }
   }
 
@@ -669,47 +576,4 @@ export async function runSync(mode: "sync" | "resend"): Promise<SyncRun> {
     `Run finished: ${sent} sent, ${failed} failed, ${waiting} waiting.`
   );
   return finish();
-}
-
-// Read ADP's per-line results, whatever shape they come in.
-function parseAdpResults(
-  post: FetchResult
-): Map<string, { status: number; code?: string; error?: string }> {
-  const out = new Map<
-    string,
-    { status: number; code?: string; error?: string }
-  >();
-  const body = post.body as Record<string, unknown>;
-  // ADP returns numeric counts alongside per-line results. Alternate APIs
-  // may return accepted/rejected arrays; iterate only arrays, never counts.
-  const arr = [body.results, body.lines, body.entries].find(Array.isArray) as
-    Record<string, unknown>[] | undefined;
-  for (const r of arr ?? []) {
-    const ref = pick(r, "sourceRef", "source_ref");
-    if (!ref) continue;
-    const st = pickNum(r, "status", "statusCode") || post.status;
-    out.set(ref, {
-      status: st,
-      code: pick(r, "code", "errorCode", "error"),
-      error: pick(r, "message", "error", "detail"),
-    });
-  }
-  const rejected = Array.isArray(body.rejected) ? body.rejected : [];
-  for (const r of rejected) {
-    const ref = pick(r, "sourceRef", "source_ref");
-    if (!ref) continue;
-    out.set(ref, {
-      status: pickNum(r, "status", "statusCode") || 400,
-      code: pick(r, "code", "errorCode"),
-      error: pick(r, "message", "error", "detail"),
-    });
-  }
-  const accepted = Array.isArray(body.accepted) ? body.accepted : [];
-  for (const r of accepted) {
-    const ref =
-      typeof r === "string" ? r : pick(r, "sourceRef", "source_ref");
-    if (!ref) continue;
-    if (!out.has(ref)) out.set(ref, { status: 201 });
-  }
-  return out;
 }

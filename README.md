@@ -47,8 +47,8 @@ Every log line shows the request and response with its status code, and
 - **401 from Deltek** — the middleware logs in again once and retries once.
 - **400 per line** — the exact error is logged and the run continues with
   the other lines.
-- **409 duplicate** — a line already in ADP is treated as done, never
-  double-posted.
+- **409 duplicate** — a line is confirmed only when ADP holds identical
+  content. Changed content is sent through the correction endpoint.
 - **500 from ADP** — the run stops, lines stay WAITING, and every try is
   logged.
 - The middleware never guesses a paycode or an associate ID.
@@ -157,3 +157,24 @@ uses memory unless an explicit Blob read/write token is provided.
 Table files use whole-table replacement. This practice project expects one
 sync run at a time; concurrent writers need database transactions or ETag
 conflict handling before this is used for production payroll.
+
+## Tracking deliveries and corrections
+
+The private `deliveries` table stores the destination URL, sourceRef, confirmed
+payload (including mapped associate ID, paycode, hours, punches and pay period),
+and confirmation time. A sync compares the current approved payload to this
+receipt. Identical confirmed lines are skipped; changed lines are corrected
+with `PUT /payroll/v1/time-entries/:sourceRef`. Run results show imported,
+corrected or unchanged for each successful line.
+
+For older imports without a receipt, the middleware reads the actual ADP line
+first. Matching content creates a confirmed receipt; different content is
+replaced in place using the previously read value as a conflict check. A 409
+alone is never treated as successful delivery. A lost response is reconciled
+on retry, so hours are not duplicated. Closed batches and conflicting edits
+remain failures for payroll review. Employee/paycode mappings remain required.
+
+Run `node tests/sync-corrections.cjs` with the `adp-payroll` repository checked
+out beside this repository to exercise both apps' real handlers against
+isolated test storage. It covers import, correction, unchanged retries,
+legacy reconciliation, lost responses, validation and closed batches.

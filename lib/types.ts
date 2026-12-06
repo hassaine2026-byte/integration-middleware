@@ -1,7 +1,6 @@
 // Shared shapes for the middleware. Plain objects only, no classes.
-// The middleware holds NO time entries of its own. Hours live only in
-// Deltek until a sync runs. Entries appear here only as run line results,
-// created during a run from the live Deltek fetch.
+// Approved time comes from Deltek; confirmed deliveries are retained for
+// comparison and correction tracking.
 
 // Connection settings, stored in the settings table.
 export type Settings = {
@@ -54,8 +53,9 @@ export type LogEntry = {
 };
 
 // Result for one line inside a run. Created during a run only, from the
-// live Deltek fetch. The middleware keeps no time entries outside a run.
+// live Deltek fetch. Confirmed payloads are also retained as delivery receipts.
 export type RunLine = TimeEntry & {
+  action?: "imported" | "corrected" | "unchanged" | "failed";
   mappedPaycode?: string;
   associateId?: string;
   status: "SENT" | "FAILED" | "WAITING";

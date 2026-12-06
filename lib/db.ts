@@ -8,7 +8,7 @@ const memory = new Map<string, unknown[]>();
 
 async function defaults(): Promise<Record<string, unknown[]>> {
   const s = await import("./seed");
-  return { settings: [s.defaultSettings()], mappings: s.SEED_MAPPINGS, xrefs: s.SEED_XREFS, runs: [] };
+  return { settings: [s.defaultSettings()], mappings: s.SEED_MAPPINGS, xrefs: s.SEED_XREFS, runs: [], deliveries: [] };
 }
 
 function copy<T>(value: T): T {
