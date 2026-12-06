@@ -680,12 +680,11 @@ function parseAdpResults(
     { status: number; code?: string; error?: string }
   >();
   const body = post.body as Record<string, unknown>;
-  const arr =
-    (body.results as Record<string, unknown>[]) ||
-    (body.lines as Record<string, unknown>[]) ||
-    (body.entries as Record<string, unknown>[]) ||
-    [];
-  for (const r of arr) {
+  // ADP returns numeric counts alongside per-line results. Alternate APIs
+  // may return accepted/rejected arrays; iterate only arrays, never counts.
+  const arr = [body.results, body.lines, body.entries].find(Array.isArray) as
+    Record<string, unknown>[] | undefined;
+  for (const r of arr ?? []) {
     const ref = pick(r, "sourceRef", "source_ref");
     if (!ref) continue;
     const st = pickNum(r, "status", "statusCode") || post.status;
@@ -695,7 +694,7 @@ function parseAdpResults(
       error: pick(r, "message", "error", "detail"),
     });
   }
-  const rejected = (body.rejected as Record<string, unknown>[]) || [];
+  const rejected = Array.isArray(body.rejected) ? body.rejected : [];
   for (const r of rejected) {
     const ref = pick(r, "sourceRef", "source_ref");
     if (!ref) continue;
@@ -705,7 +704,7 @@ function parseAdpResults(
       error: pick(r, "message", "error", "detail"),
     });
   }
-  const accepted = (body.accepted as Record<string, unknown>[]) || [];
+  const accepted = Array.isArray(body.accepted) ? body.accepted : [];
   for (const r of accepted) {
     const ref =
       typeof r === "string" ? r : pick(r, "sourceRef", "source_ref");
